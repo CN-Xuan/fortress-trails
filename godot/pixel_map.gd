@@ -356,6 +356,9 @@ func walkable(point: Vector2i) -> bool:
 func walk_destination(point: Vector2i) -> Vector3i:
 	return Vector3i(point.x,point.y,level-1 if _shows_below(point) else level)
 
+func can_walk_to(point: Vector2i) -> bool:
+	return _walkable_at(walk_destination(point))
+
 func _shape(point: Vector3i) -> String:
 	var row: Array = _route_tiles.get(point,[])
 	return "" if row.is_empty() else str(row[3])
@@ -371,9 +374,7 @@ func _has_ramp_exit(low: Vector3i) -> bool:
 func _step_destination(from: Vector3i, offset: Vector2i) -> Vector3i:
 	var flat := from+Vector3i(offset.x,offset.y,0)
 	if _walkable_at(flat):
-		if offset.x == 0 or offset.y == 0 or (_walkable_at(from+Vector3i(offset.x,0,0)) and _walkable_at(from+Vector3i(0,offset.y,0))):
-			return flat
-		return from
+		return flat
 	if _shape(flat) == "RAMP_TOP":
 		var down := flat-Vector3i(0,0,1)
 		if _walkable_at(down) and _has_ramp_exit(down):

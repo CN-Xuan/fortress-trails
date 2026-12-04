@@ -6,7 +6,7 @@ Fortress Trails is a standalone 2.5D pixel-art companion client for Dwarf Fortre
 
 ## 下载与游玩
 
-1. 在 [0.1.1 Beta 发布页](https://github.com/CN-Xuan/fortress-trails/releases/tag/v0.1.1-beta) 下载并完整解压 Windows 客户端。
+1. 在 [0.1.2 Beta 发布页](https://github.com/CN-Xuan/fortress-trails/releases/tag/v0.1.2-beta) 下载并完整解压 Windows 客户端。
 2. 安装《矮人要塞》53.17 和 DFHack 53.17-r1。进入一个冒险存档，并保持原版窗口打开。
 3. 双击 `启动冒险2.5D.cmd`。如果一直等待联动，在 DFHack 控制台运行 `adventure-3d`。
 
@@ -14,7 +14,7 @@ Fortress Trails is a standalone 2.5D pixel-art companion client for Dwarf Fortre
 
 ## Download and play
 
-1. Download the Windows package from the [0.1.1 Beta release](https://github.com/CN-Xuan/fortress-trails/releases/tag/v0.1.1-beta) and extract the whole archive.
+1. Download the Windows package from the [0.1.2 Beta release](https://github.com/CN-Xuan/fortress-trails/releases/tag/v0.1.2-beta) and extract the whole archive.
 2. Install Dwarf Fortress 53.17 and DFHack 53.17-r1. Load an Adventure Mode save and leave Dwarf Fortress open.
 3. Double-click `启动冒险2.5D.cmd`. If the client keeps waiting, run `adventure-3d` in the DFHack console.
 

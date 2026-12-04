@@ -890,7 +890,7 @@ func _process(_delta: float) -> void:
 		if _ready_to_act():
 			if map.aiming:
 				_probe_aim(_hover)
-			elif map.level==map.player_level:
+			else:
 				_drive()
 	else:
 		_clear_hover()
@@ -1013,6 +1013,8 @@ func _render_hover(tile: Vector2i, hit: Array, local: Vector2) -> void:
 		words = _aim_caption(_hover,map.cursor)
 	elif map.level!=map.player_level:
 		words = map.terrain_name(map.cursor) if _hover.is_empty() else str(_hover[5])
+		if _hover.is_empty() and map.can_walk_to(map.cursor):
+			words = "点击寻路" if words.is_empty() else words+"  ·  点击寻路"
 	elif not _hover.is_empty() and int(_hover[4])<map.level:
 		words = "%s  ·  低一层" % _hover[5]
 	elif _hovering_pile(map.cursor,_hover):
@@ -1177,8 +1179,11 @@ func _arrow_step() -> Vector2i:
 
 func _drive() -> void:
 	var manual := _arrow_step()
-	if manual != Vector2i.ZERO and (not map.path.is_empty() or not _approach.is_empty()):
-		_cancel_route()
+	if manual != Vector2i.ZERO:
+		if not map.path.is_empty() or not _approach.is_empty():
+			_cancel_route()
+		if map.set_view_level(map.player_level):
+			_update_layer_status()
 	_advance(Time.get_ticks_msec(),manual)
 
 func _advance(now: int, manual := Vector2i.ZERO) -> void:
@@ -1239,9 +1244,6 @@ func _click(position: Vector2) -> void:
 		return
 	if bridge.waiting:
 		return
-	if map.level!=map.player_level:
-		_flash("Ctrl + 滚轮回到第 %d 层后可操作" % map.player_level)
-		return
 	if map.aiming:
 		for panel in _hud_panels():
 			if panel.is_visible_in_tree() and panel.get_global_rect().has_point(position):
@@ -1259,8 +1261,11 @@ func _click(position: Vector2) -> void:
 		_aim_with_keys = false
 		_aim_cell = cell
 		_shoot_at(cell,hit)
-	elif not hit.is_empty() and int(hit[4])<map.level:
+	elif not hit.is_empty() and int(hit[4])!=map.player_level and hit[0]=="unit":
 		_plan_approach(hit,"")
+	elif map.level!=map.player_level:
+		if map.can_walk_to(cell):
+			_plan_walk(cell)
 	elif _hovering_pile(cell,hit):
 		menus.open_pile(Vector3i(cell.x,cell.y,map.level),false)
 		_clear_hover()
@@ -1268,12 +1273,13 @@ func _click(position: Vector2) -> void:
 		_plan_walk(cell)
 	elif not hit.is_empty():
 		_interact(hit)
-	elif cell != map.cell and (map.walkable(cell) or map.walk_destination(cell).z<map.level):
+	elif map.can_walk_to(cell):
 		_plan_walk(cell)
 
 func _plan_walk(destination: Vector2i) -> void:
-	if destination != map.cell:
-		map.path = map.route_to([map.walk_destination(destination)])
+	var goal := map.walk_destination(destination)
+	if goal != map.player_position():
+		map.path = map.route_to([goal])
 		if map.path.is_empty():
 			_flash("找不到可走的路线")
 
