@@ -14,6 +14,30 @@ const WALL_WEST := 8
 var _textures := {}
 var _silhouettes := {}
 var _highlights := {}
+var _meadow: Texture2D
+
+func meadow() -> Texture2D:
+	if _meadow:
+		return _meadow
+	var noise := FastNoiseLite.new()
+	noise.seed = 691
+	noise.frequency = .046
+	noise.fractal_octaves = 4
+	var broad := noise.get_seamless_image(256,256)
+	noise.seed = 211
+	noise.frequency = .31
+	noise.fractal_octaves = 2
+	var grain := noise.get_seamless_image(256,256)
+	var image := Image.create_empty(256,256,false,Image.FORMAT_RGBA8)
+	for y in 256:
+		for x in 256:
+			var area := smoothstep(.20,.79,broad.get_pixel(x,y).r)
+			var detail := grain.get_pixel(x,y).r
+			var tone := Color("#889c78").lerp(Color("#d9d6ae"),area)
+			tone *= lerpf(.83,1.14,detail)
+			image.set_pixel(x,y,tone)
+	_meadow = ImageTexture.create_from_image(image)
+	return _meadow
 
 func highlight(sprite: Texture2D) -> Texture2D:
 	if _highlights.has(sprite):
@@ -71,22 +95,14 @@ func tile(kind: String, variant: int) -> Texture2D:
 			"grass", "dirt":
 				var grass := kind == "grass"
 				image.fill(Color("#c4cbb5") if grass else Color("#cabeab"))
-				for dot in 36:
+				for _dot in (29 if grass else 36):
 					var value := rng.randf_range(.68,.90)
 					var x := rng.randi_range(0,31)
 					var y := rng.randi_range(0,23)
-					_fill(image,x,y,rng.randi_range(1,5),1,Color(value,value,value*.92))
-					if grass and dot%4==0:
-						_fill(image,x,y-2,1,3,Color(value*.87,value*.96,value*.86))
-						_fill(image,x+2,y-3,1,2,Color(value*1.14,value*1.16,value*.92))
-				if grass and variant % 3 == 0:
-					var x := rng.randi_range(6,24)
-					var y := rng.randi_range(7,19)
-					_fill(image,x,y-3,1,4,Color("#919b6b"))
-					_fill(image,x+3,y-1,1,4,Color("#868e5d"))
-					_fill(image,x-2,y-2,1,3,Color("#596340"))
-					_fill(image,x,y-4,1,1,Color("#e4c793"))
-					_fill(image,x+3,y-2,1,1,Color("#e0b88a"))
+					var speck := Color(value,value,value*.92)
+					if grass:
+						speck = speck.lerp(Color("#c4cbb5"),.42)
+					_fill(image,x,y,rng.randi_range(1,5),1,speck)
 			"scorch", "ashes":
 				var ash := kind=="ashes"
 				image.fill(Color("#aba39b") if ash else Color("#9e8e7b"))
@@ -117,6 +133,103 @@ func tile(kind: String, variant: int) -> Texture2D:
 				var old := image.get_pixelv(pt)
 				image.set_pixelv(pt,old.lightened(.053) if i % 3 else old.darkened(.11))
 		_textures[key] = ImageTexture.create_from_image(image)
+	return _textures[key]
+
+func dirt_edge(variant: int, borders: int) -> Texture2D:
+	var key := "dirt_edge/%d/%d" % [variant,borders]
+	if _textures.has(key):
+		return _textures[key]
+	var image := tile("dirt",variant).get_image()
+	var seed := float(variant)*.63
+	for y in TILE.y:
+		for x in TILE.x:
+			var horizontal := 2.8+sin(x*.43+seed)*1.5+sin(x*1.26-seed)*.9
+			var vertical := 2.8+sin(y*.51+seed)*1.6+sin(y*1.33-seed)*.9
+			var distance := 8.0
+			if borders & WALL_NORTH:
+				distance = minf(distance,y-horizontal)
+			if borders & WALL_EAST:
+				distance = minf(distance,TILE.x-1-x-vertical)
+			if borders & WALL_SOUTH:
+				distance = minf(distance,TILE.y-1-y-horizontal)
+			if borders & WALL_WEST:
+				distance = minf(distance,x-vertical)
+			if distance < 1.0:
+				var color := image.get_pixel(x,y)
+				color.a = smoothstep(-.9,1.0,distance)
+				image.set_pixel(x,y,color)
+	_textures[key] = ImageTexture.create_from_image(image)
+	return _textures[key]
+
+func grass_patch(ground: String, variant: int, sway: int, density: int) -> Texture2D:
+	var key := "blades/%s/%d/%d/%d" % [ground,variant,sway,density]
+	if _textures.has(key):
+		return _textures[key]
+	var rng := RandomNumberGenerator.new()
+	rng.seed = hash([ground,variant])
+	var image := Image.create_empty(TILE.x,TILE.y,false,Image.FORMAT_RGBA8)
+	var dry := ground in ["GRASS_DRY","GRASS_DEAD"]
+	var dense := ground == "GRASS_LIGHT"
+	var root := Color("#776b40") if dry else Color("#394c2f")
+	var leaf := Color("#a9935d") if dry else (Color("#81994f") if dense else Color("#6b8849"))
+	var tips := Color("#dfc289") if dry else (Color("#b3bb6c") if dense else Color("#9dad62"))
+	var tufts := rng.randi_range(2,3) if dry else rng.randi_range(2,4)+density*2
+	for tuft in tufts:
+		var at := Vector2i(rng.randi_range(4,28),rng.randi_range(6,22))
+		var height := rng.randi_range(3,5) if dry else rng.randi_range(4,8 if dense else 7)
+		if not dry and density==2 and tuft==0:
+			height = rng.randi_range(9,12)
+			at.y = maxi(at.y,height+1)
+		var tone := leaf.lerp(tips,rng.randf_range(0.0,.33))
+		_fill(image,at.x-3,at.y,7,1,Color(root,.72))
+		_fill(image,at.x-2,at.y+1,5,1,Color(root,.40))
+		for blade in [-1,1,0]:
+			var base := at+Vector2i(blade,0)
+			var tall := height if blade == 0 else height-rng.randi_range(1,2)
+			var middle := base+Vector2i(blade,-tall/2)
+			var tip := base+Vector2i(blade*2+sway,-tall)
+			_line(image,base,middle,1,root.lerp(tone,.60))
+			_line(image,middle,tip,1,tone if blade == 0 else tone.darkened(.14))
+			_fill(image,tip.x,tip.y,1,1,tips if blade == 0 else tone)
+	_textures[key] = ImageTexture.create_from_image(image)
+	return _textures[key]
+
+func clover(variant: int) -> Texture2D:
+	var key := "clover/%d" % variant
+	if _textures.has(key):
+		return _textures[key]
+	var image := Image.create_empty(TILE.x,TILE.y,false,Image.FORMAT_RGBA8)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = hash(key)
+	var anchor := Vector2i(rng.randi_range(8,23),rng.randi_range(9,17))
+	for i in rng.randi_range(3,6):
+		var at := anchor+Vector2i(rng.randi_range(-6,6),rng.randi_range(-5,6))
+		var leaf := Color("#536c3a").lerp(Color("#83934e"),rng.randf())
+		_fill(image,at.x-2,at.y+1,5,2,Color("#3a5030"))
+		_fill(image,at.x-2,at.y,2,1,leaf)
+		_fill(image,at.x+1,at.y,2,1,leaf)
+		_fill(image,at.x,at.y-2,1,3,leaf.lightened(.14))
+		_fill(image,at.x,at.y+1,1,1,Color("#a6a265"))
+	_textures[key] = ImageTexture.create_from_image(image)
+	return _textures[key]
+
+func wildflowers(variant: int, warm: bool) -> Texture2D:
+	var key := "wildflowers/%d/%s" % [variant,warm]
+	if _textures.has(key):
+		return _textures[key]
+	var image := Image.create_empty(TILE.x,TILE.y,false,Image.FORMAT_RGBA8)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = hash(key)
+	var shade := Color("#8d5454") if warm else Color("#ac9c62")
+	var bloom := Color("#c67b69") if warm else Color("#e2cc8d")
+	var anchor := Vector2i(rng.randi_range(8,24),rng.randi_range(7,17))
+	for i in rng.randi_range(5,9):
+		var at := anchor+Vector2i(rng.randi_range(-9,9),rng.randi_range(-6,6))
+		_fill(image,at.x-2,at.y+1,5,2,Color("#415d40"))
+		_line(image,at+Vector2i(1,2),at,1,Color("#7a8d56"))
+		_fill(image,at.x-1,at.y,3,1,shade)
+		_fill(image,at.x,at.y-1,2 if i%3==0 else 1,1,bloom)
+	_textures[key] = ImageTexture.create_from_image(image)
 	return _textures[key]
 
 func outcrop(variant: int, links: int) -> Texture2D:

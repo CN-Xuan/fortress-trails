@@ -12,6 +12,7 @@ const INK := Color("#eee3ce")
 const MUTED := Color("#b3a691")
 const GOLD := Color("#e3bd7a")
 const INVALID := Vector2i(-1,-1)
+const NO_STEP := Vector3i(-1,-1,-1)
 const STEPS := {"0,-1":"N","1,0":"E","0,1":"S","-1,0":"W","1,-1":"NE","1,1":"SE","-1,1":"SW","-1,-1":"NW"}
 const AIM_KEYS := {KEY_UP:Vector2i.UP,KEY_DOWN:Vector2i.DOWN,KEY_LEFT:Vector2i.LEFT,KEY_RIGHT:Vector2i.RIGHT}
 const SHORTCUTS := {KEY_I:"/inventory",KEY_X:"actions",KEY_P:"profile",KEY_C:"/survival",KEY_J:"/journal",KEY_M:"/travel/map"}
@@ -24,6 +25,7 @@ const CONNECTION_TEXT := {
 	"waiting_bridge": ["等待本地联动", "使用「启动冒险2.5D.cmd」启动客户端。联动可用后会自动连接。"],
 	"waiting_script": ["等待游戏联动", "在原版进入冒险存档。如果仍停留在这里，在 DFHack 控制台运行 adventure-3d。"],
 	"stale": ["联动暂时中断", "请检查原版窗口。存档恢复联动后，这里会自动继续。"],
+	"awaiting_save": ["等待冒险存档", "在原版窗口选择或载入冒险存档。进入地图后会自动继续联动。"],
 	"native_screen": ["等待原版冒险画面", "请在原版窗口载入冒险存档，或完成当前原版菜单操作。"],
 }
 const FEEDBACK := {
@@ -58,11 +60,14 @@ var _hero: Label
 var _connection_card: VBoxContainer
 var _connection_title: Label
 var _connection_detail: Label
+var _original_window: Button
 var _return_to_live: Button
 var _portrait: TextureRect
 var _portrait_key := -1
 var _condition: HBoxContainer
 var _need_labels := {}
+var _burden_chip: PanelContainer
+var _burden_text: Label
 var _weather: Label
 var _weather_detail: Label
 var _tracking_detail: Label
@@ -100,8 +105,8 @@ var _name_pool: Array[Label] = []
 var _toast_until := 0
 var _last_result := ""
 var _next_move := 0
-var _step_pending := INVALID
-var _step_origin := INVALID
+var _step_pending := NO_STEP
+var _step_origin := NO_STEP
 var _step_until := 0
 var _step_retries := 0
 var _opening_door := false
@@ -133,7 +138,7 @@ func _ready() -> void:
 shader_type canvas_item;
 void fragment() {
 	vec2 edge = (UV - vec2(0.5)) * vec2(1.0, 0.83);
-	float shade = 1.0 - smoothstep(0.16, 0.66, length(edge)) * 0.20;
+	float shade = 1.0 - smoothstep(0.16, 0.66, length(edge)) * 0.10;
 	COLOR = texture(TEXTURE, UV) * vec4(vec3(shade), 1.0);
 }
 """
@@ -266,6 +271,13 @@ func _build_hud() -> void:
 		var value := Menus.label(entry[1],12,Menus.SUCCESS,false)
 		chip.add_child(value)
 		_need_labels[entry[0]] = [chip,value,entry[1]]
+	_burden_chip = PanelContainer.new()
+	_burden_chip.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_burden_chip.add_theme_stylebox_override("panel",Menus.box_style(Color("#362721"),Color("#765344"),4,4))
+	_condition.add_child(_burden_chip)
+	_burden_text = Menus.label("",12,Menus.DANGER,false)
+	_burden_chip.add_child(_burden_text)
+	_burden_chip.hide()
 	_wounds = Menus.label("",12,Menus.DANGER,false)
 	_condition.add_child(_wounds)
 	_wounds.hide()
@@ -337,7 +349,8 @@ func _build_hud() -> void:
 	var connection_actions := HBoxContainer.new()
 	connection_actions.add_theme_constant_override("separation",8)
 	_connection_card.add_child(connection_actions)
-	connection_actions.add_child(Menus.button("打开原版",_open_original_game))
+	_original_window = Menus.button("打开原版",_open_original_game)
+	connection_actions.add_child(_original_window)
 	connection_actions.add_child(Menus.button("离线试玩 · F2",_enter_preview))
 	connection_panel.hide()
 	_view.add_child(_system)
@@ -375,11 +388,23 @@ func _update(snapshot: Dictionary) -> void:
 	_return_to_live.visible = _preview
 	if snapshot.get("session")!=_state.get("session"):
 		_context.close()
+		_system.close()
 		_cancel_route()
+		_clear_hover()
+		_picture.hide()
+		_hero.text = "矮人要塞 · 冒险"
+		_portrait.texture = null
+		_portrait_key = -1
+		_condition.hide()
+		_blood.get_parent().hide()
+		_weather.text = ""
+		_weather_detail.text = ""
 		_ranged = {}
 		_aim = false
 		_aim_cell = INVALID
+		_aim_with_keys = false
 		_cancel_reload = false
+		_probe_key = ""
 		_probe_sent = ""
 		_reload_request_ack = -1
 		_reload_queued = false
@@ -412,7 +437,7 @@ func _update(snapshot: Dictionary) -> void:
 		_zone.text = "已联动  ·  原版交互"
 	elif not snapshot.get("world_action_busy",false) and not snapshot.get("inventory_busy",false):
 		_picture.hide()
-		_show_connection("native_screen")
+		_show_connection(str(snapshot.get("adventure_status","native_screen")))
 	var record := str([snapshot.get("session"),snapshot.get("ack"),snapshot.get("result")])
 	if record != _last_result:
 		_last_result = record
@@ -432,8 +457,14 @@ func _update(snapshot: Dictionary) -> void:
 			details.append("%.1f °C" % float(temperature))
 		_weather_detail.text = "  ·  ".join(details)
 	var needs: Dictionary = snapshot.get("needs",{})
+	var burden: Dictionary = snapshot.get("burden",{})
+	var burden_level := int(burden.get("level",0))
+	_burden_chip.visible = burden_level > 0
+	if burden_level > 0:
+		_burden_text.text = Menus.burden_name(burden_level) + " · 减速"
+		_burden_text.add_theme_color_override("font_color",Menus.burden_color(burden_level))
 	if snapshot.has("pos") or snapshot.has("needs"):
-		_condition.visible = not needs.is_empty()
+		_condition.visible = not needs.is_empty() or burden_level > 0
 		for need in _need_labels:
 			var nodes: Array = _need_labels[need]
 			nodes[0].visible = needs.has(need)
@@ -481,10 +512,14 @@ func _show_connection(status: String) -> void:
 	var copy: Array = CONNECTION_TEXT[status]
 	_connection_title.text = copy[0]
 	_connection_detail.text = copy[1]
+	_original_window.text = "最小化 2.5D 窗口" if bridge.online else "打开原版"
 	_zone.text = copy[0]
 	_zone.tooltip_text = ""
 
 func _open_original_game() -> void:
+	if bridge.online:
+		get_window().mode = Window.MODE_MINIMIZED
+		return
 	if OS.shell_open("steam://rungameid/975370") != OK:
 		_flash("请从 Steam 打开矮人要塞")
 
@@ -549,7 +584,7 @@ func _leave_preview() -> void:
 	_system.close()
 	_return_to_live.hide()
 	_offline()
-	_show_connection("native_screen" if bridge.online else bridge.connection_status)
+	_show_connection(str(bridge.state.get("adventure_status","native_screen")) if bridge.online else bridge.connection_status)
 	bridge.set_process(true)
 
 func _sync_display() -> void:
@@ -964,7 +999,7 @@ func _update_hover(pointer: Vector2) -> void:
 	if not over_map:
 		_clear_hover()
 		return
-	var picked := map.pick(local)
+	var picked := map.pick(local,false,not map.targeting)
 	_render_hover(picked.get("tile",map.map_point(local)),picked.get("row",[]),local)
 
 func _render_hover(tile: Vector2i, hit: Array, local: Vector2) -> void:
@@ -978,6 +1013,8 @@ func _render_hover(tile: Vector2i, hit: Array, local: Vector2) -> void:
 		words = _aim_caption(_hover,map.cursor)
 	elif map.level!=map.player_level:
 		words = map.terrain_name(map.cursor) if _hover.is_empty() else str(_hover[5])
+	elif not _hover.is_empty() and int(_hover[4])<map.level:
+		words = "%s  ·  低一层" % _hover[5]
 	elif _hovering_pile(map.cursor,_hover):
 		var groups := Menus.pile_groups(map.items_at(map.cursor))
 		var samples: PackedStringArray = []
@@ -998,6 +1035,8 @@ func _render_hover(tile: Vector2i, hit: Array, local: Vector2) -> void:
 		words = map.sound_name(local)
 		if words.is_empty():
 			words = map.terrain_name(map.cursor)
+		if map.walk_destination(map.cursor).z<map.level:
+			words = "低一层 · 点击寻路" if words.is_empty() else words+"  ·  通往低一层"
 	if _tracking and not map.aiming and not map.targeting:
 		var track := map.track_name(map.cursor)
 		if not track.is_empty():
@@ -1099,16 +1138,16 @@ func _cancel_route() -> void:
 	_approach = []
 	_approach_route = ""
 	_approach_waiting = false
-	_step_pending = INVALID
+	_step_pending = NO_STEP
 	_opening_door = false
 	_step_retries = 0
 
 func _retry_route() -> void:
 	_clear_reload_request()
-	if _step_pending == INVALID and not _approach_waiting:
+	if _step_pending == NO_STEP and not _approach_waiting:
 		_flash("原版正忙，请再试一次")
 		return
-	_step_pending = INVALID
+	_step_pending = NO_STEP
 	_opening_door = false
 	_approach_waiting = false
 	_step_retries += 1
@@ -1145,20 +1184,21 @@ func _drive() -> void:
 func _advance(now: int, manual := Vector2i.ZERO) -> void:
 	if bridge.waiting or now < _next_move:
 		return
-	if _step_pending != INVALID:
-		if map.cell != _step_pending:
+	var position := map.player_position()
+	if _step_pending != NO_STEP:
+		if position != _step_pending:
 			# DFHack can acknowledge input before the original game advances the turn.
 			if _step_until == 0:
 				_step_until = now+1600
-			if map.cell == _step_origin and now < _step_until:
+			if position == _step_origin and now < _step_until:
 				return
-			if map.cell != _step_origin or not _opening_door or map.closed_door(_step_pending):
+			if position != _step_origin or not _opening_door or map.closed_door(Vector2i(_step_pending.x,_step_pending.y)):
 				_cancel_route()
 				_flash("原版没有走到下一格")
 				return
-		elif not map.path.is_empty() and map.path[0] == map.cell:
+		elif not map.path.is_empty() and map.path[0] == position:
 			map.path.pop_front()
-		_step_pending = INVALID
+		_step_pending = NO_STEP
 		_opening_door = false
 		_step_retries = 0
 		_next_move = now+110
@@ -1168,17 +1208,17 @@ func _advance(now: int, manual := Vector2i.ZERO) -> void:
 			_next_move = now+150
 		return
 	if not map.path.is_empty():
-		var next: Vector2i = map.path[0]
-		var origin := map.cell
-		var key := _move_key(next-origin)
-		if key.is_empty() or not map.walkable(next):
+		var next: Vector3i = map.path[0]
+		var delta := next-position
+		var key := ("UP" if delta.z>0 else "DOWN") if delta.x==0 and delta.y==0 else _move_key(Vector2i(delta.x,delta.y))
+		if key.is_empty() or not map.can_route_step(position,next):
 			_cancel_route()
 			_flash("路径被挡住了")
 		elif _send("/move/"+key):
-			_step_origin = origin
+			_step_origin = position
 			_step_pending = next
 			_step_until = 0
-			_opening_door = map.closed_door(next)
+			_opening_door = delta.z==0 and map.closed_door(Vector2i(next.x,next.y))
 			_next_move = now+145
 		return
 	if _approach_waiting:
@@ -1186,7 +1226,7 @@ func _advance(now: int, manual := Vector2i.ZERO) -> void:
 		return
 	if not _approach.is_empty():
 		for row: Array in map.visible_choices():
-			if row[0] == _approach[0] and int(row[1]) == int(_approach[1]) and map.distance(_point(row)) <= 1:
+			if row[0] == _approach[0] and int(row[1]) == int(_approach[1]) and int(row[4])==map.player_level and map.distance(_point(row)) <= 1:
 				_approach_waiting = _send(_approach_route)
 				if not _approach_waiting:
 					_cancel_route()
@@ -1209,7 +1249,7 @@ func _click(position: Vector2) -> void:
 	var local := _pointer_local(position)
 	if not Rect2(Vector2.ZERO,Vector2(_frame.size)).has_point(local):
 		return
-	var picked := map.pick(local)
+	var picked := map.pick(local,false,not map.aiming and not map.targeting)
 	var hit: Array = picked.get("row",[])
 	var cell: Vector2i = picked.get("tile",map.map_point(local))
 	_cancel_route()
@@ -1219,6 +1259,8 @@ func _click(position: Vector2) -> void:
 		_aim_with_keys = false
 		_aim_cell = cell
 		_shoot_at(cell,hit)
+	elif not hit.is_empty() and int(hit[4])<map.level:
+		_plan_approach(hit,"")
 	elif _hovering_pile(cell,hit):
 		menus.open_pile(Vector3i(cell.x,cell.y,map.level),false)
 		_clear_hover()
@@ -1226,12 +1268,12 @@ func _click(position: Vector2) -> void:
 		_plan_walk(cell)
 	elif not hit.is_empty():
 		_interact(hit)
-	elif cell != map.cell and map.walkable(cell):
+	elif cell != map.cell and (map.walkable(cell) or map.walk_destination(cell).z<map.level):
 		_plan_walk(cell)
 
 func _plan_walk(destination: Vector2i) -> void:
 	if destination != map.cell:
-		map.path = map.route_to([destination])
+		map.path = map.route_to([map.walk_destination(destination)])
 		if map.path.is_empty():
 			_flash("找不到可走的路线")
 
@@ -1260,15 +1302,19 @@ func _approach_and_send(hit: Array, route: String) -> void:
 		_approach_route = route
 		_advance(Time.get_ticks_msec())
 		return
-	var adjacent: Array[Vector2i] = []
+	_plan_approach(hit,route)
+
+func _plan_approach(hit: Array, route: String) -> void:
+	var point := _point(hit)
+	var altitude := int(hit[4])
+	var adjacent: Array[Vector3i] = []
 	for step in Map.STEPS:
 		var target: Vector2i = point+step
-		if map.walkable(target):
-			adjacent.append(target)
+		adjacent.append(Vector3i(target.x,target.y,altitude))
 	map.path = map.route_to(adjacent)
 	if map.path.is_empty():
 		_flash("找不到靠近目标的路线")
-	else:
+	elif not route.is_empty():
 		_approach = hit
 		_approach_route = route
 
@@ -1482,6 +1528,10 @@ func _input(event: InputEvent) -> void:
 				_toggle_aim()
 			elif not map.path.is_empty() or not _approach.is_empty():
 				_cancel_route()
+			elif _system.is_open():
+				_system.close()
+			elif _scene_ready() and bridge.online:
+				_shortcut("/action/game_menu")
 			else:
 				_system.toggle()
 		_: return

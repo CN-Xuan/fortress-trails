@@ -1815,6 +1815,32 @@ local function survival_status(unit)
     }
 end
 
+local function adventure_burden(unit)
+    local whole,fraction=0,0
+    local armor=dfhack.units.getEffectiveSkill(unit,df.job_skill.ARMOR)
+    for _,entry in ipairs(unit.inventory) do
+        local item=entry.item
+        if item then
+            -- DF computes carried containers with their contents already included.
+            if not item.flags.weight_computed then return end
+            local w,f=item.weight.whole,item.weight.fraction
+            local mode=df.inv_item_role_type[entry.mode]
+            if armor>1 and (mode=='Worn' or mode=='WrappedAround') and item:isArmor() then
+                local factor=math.max(0,15-armor)
+                w,f=w*factor//16,f*factor//16
+            end
+            whole,fraction=whole+w,fraction+f
+        end
+    end
+    local size=unit.body.size_info.size_cur
+    local strength=dfhack.units.getPhysicalAttrValue(unit,df.physical_attribute_type.STRENGTH)
+    -- Adventure inventory thresholds use hundredths of a weight unit.
+    local limit=math.max(1,size>=300000 and size//1000*strength or size*strength//1000)
+    local weight=whole*100+fraction//10000
+    local level=weight>limit*3//2 and 2 or weight>limit and 1 or 0
+    return {weight=weight,limit=limit,level=level}
+end
+
 local health = {
     part_names={NOSE='鼻子', L_EYE='左眼', R_EYE='右眼', MOUTH='口腔', TONGUE='舌头', TEETH='牙齿'},
     tissue_names={SKIN='皮肤', FAT='脂肪', MUSCLE='肌肉', BONE='骨骼', CARTILAGE='软骨',
@@ -2607,8 +2633,7 @@ local function read_menu(kind,screen)
             if label then rows[#rows+1]={label=label,instruction=true} end
         end
         local state=menu_state(kind,rows,'game_menu:'..options.context..':'..json.encode(rows),false,0)
-        state.title='原版暂停菜单'
-        state.summary='请在原版窗口完成下面的操作，或在这里关闭暂停菜单。'
+        state.title='暂停'
         return state
     end
     if kind=='world_target' then return actions.read_target() end
@@ -3391,11 +3416,24 @@ local function publish_rest_progress()
         menu=menu,time=os.time()})
 end
 
+local function reset_adventure()
+    tiles,blocks,terrain_palette,last_x,last_y,last_z,refresh=nil,nil,nil,nil,nil,nil,nil
+    menu,menu_signature,menu_revision,menu_ticks=nil,nil,0,0
+    pickup_choice,talk_target,world_object,transfer,consumption=nil,nil,nil,nil,nil
+    combat_target,combat_part,combat_report_start,combat_report_until=nil,nil,nil,nil
+    trade_report_start,trade_report_until,trade_partner=nil,nil,nil
+    reload_task,shot_task,ranged_preview=nil,nil,nil
+    actions.tile_context,actions.rest_pending,actions.target_pending,actions.target_step=nil,nil,nil,nil
+    travel.plan,travel.note,travel.pending,travel.id,travel.cache=nil,nil,nil,nil,nil
+    ack,move_result=0,nil
+end
+
 local function tick()
-    local unit, screen = context()
-    if not dfhack.world.isAdventureMode() then
-        travel.plan,travel.note,travel.pending,travel.id,travel.cache=nil,nil,nil,nil,nil
+    if not dfhack.isWorldLoaded() or not dfhack.world.isAdventureMode() then
+        publish({session=session,ack=ack,ready=false,adventure_status='awaiting_save',time=os.time()})
+        return
     end
+    local unit, screen = context()
     if consumption then
         local result=check_consumption()
         if not result then
@@ -3683,6 +3721,8 @@ local function tick()
     state.projectiles=senses.projectiles()
     state.trade_log = recent_trade_reports()
     state.speech = visible_speech()
+    local carrier=dfhack.isMapLoaded() and dfhack.world.getAdventurer()
+    if carrier then state.burden=adventure_burden(carrier) end
     local scene_unit=unit or (current_menu_kind=='world_target' and dfhack.world.getAdventurer())
     if scene_unit then
         local unit=scene_unit
@@ -3739,11 +3779,7 @@ end
 if dfhack_flags.module then return end
 if ... == 'stop' then
     running = false
-    reload_task=nil
-    actions.tile_context=nil
-    actions.rest_pending=nil
-    actions.target_pending=nil
-    travel.plan,travel.note,travel.pending,travel.id,travel.cache=nil,nil,nil,nil,nil
+    dfhack.onStateChange.adventure25d_bridge = nil
     publish({ready=false, time=os.time()})
     return
 end
@@ -3752,15 +3788,23 @@ if running then
     return
 end
 running = true
-session = ('%d-%s'):format(os.time(), tostring({}):match('0x%x+') or tostring(os.clock()))
-ack = 0
-move_result = nil
-local generation = session
+local generation = ('%d-%s'):format(os.time(), tostring({}):match('0x%x+') or tostring(os.clock()))
+local world_revision = 0
+poll_generation = generation
+session = generation .. '-0'
+reset_adventure()
+dfhack.onStateChange.adventure25d_bridge = function(event)
+    if event ~= SC_WORLD_UNLOADED then return end
+    reset_adventure()
+    world_revision = world_revision + 1
+    session = generation .. '-' .. world_revision
+end
 local function poll()
-    if not running or session ~= generation then return end
+    if not running or poll_generation ~= generation then return end
     local ok, err = pcall(tick)
     if not ok then
         running = false
+        dfhack.onStateChange.adventure25d_bridge = nil
         dfhack.printerr('Adventure 3D stopped: ' .. tostring(err))
         return
     end

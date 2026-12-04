@@ -14,6 +14,7 @@ var sun_strength := .29
 var cloud_strength := 0.0
 var cloud_texture: Texture2D
 var _masks := {}
+var _wall_contacts := {}
 var _contact: Texture2D
 var _cloud_noise: Image
 var _cloud_mask: Image
@@ -29,11 +30,12 @@ func update(environment: Dictionary) -> void:
 	var cloud := .55 if str(environment.get("weather","None")).to_upper() in ["RAIN","SNOW"] else 1.0
 	var sky := Color("#c5d6ef").lerp(Color("#fff7e7"),daylight)
 	outside = sky.lerp(Color("#ffe1bf"),warm*.52)
-	outside = outside.darkened((1.0-daylight)*.26+(1.0-cloud)*.08)
-	inside = Color("#b8acaa").lerp(Color("#e0d1bb"),daylight*.82)
+	outside = outside.darkened((1.0-daylight)*.41+(1.0-cloud)*.12)
+	outside *= Color.WHITE.lerp(Color(1.12,1.09,1.03),daylight*cloud)
+	inside = Color("#7f8397").lerp(Color("#c2b6a5"),daylight)
 	var sweep := (1.0-sun*.29)
-	cast = Vector2(roundf(-cos(angle)*26.0*sweep/2.0)*2.0,roundf((18.0-9.0*sun)/2.0)*2.0)
-	sun_strength = (.12+.24*smoothstep(.0,.58,sun))*daylight*cloud
+	cast = Vector2(roundf(-cos(angle)*30.0*sweep/2.0)*2.0,roundf((22.0-10.0*sun)/2.0)*2.0)
+	sun_strength = (.21+.27*smoothstep(.0,.58,sun))*daylight*cloud
 	var sky_layers: Dictionary = environment.get("clouds",{})
 	var cumulus := int(sky_layers.get("cumulus",0))
 	var stratus := int(sky_layers.get("stratus",0))
@@ -55,6 +57,9 @@ func shade_under_cloud(world: Vector2) -> float:
 		return 0.0
 	var source := Vector2i(cloud_source(world).posmod(CLOUD_SIZE).floor())
 	return _cloud_mask.get_pixelv(source).a*cloud_strength
+
+func shelter_light(exposure: float) -> Color:
+	return inside.lerp(outside*Color("#f5e9d2"),exposure)
 
 func _build_cloud_texture(style: int) -> void:
 	if _cloud_noise == null:
@@ -83,21 +88,34 @@ func ground_shadow(walls: int, trees: int) -> Texture2D:
 	if _masks.size() >= 224:
 		_masks.clear()
 	var image := Image.create_empty(int(GRID.x),int(GRID.y),false,Image.FORMAT_RGBA8)
+	var stride := image.get_width()+2
+	var samples := PackedFloat32Array()
+	samples.resize(stride*(image.get_height()+2))
+	for y in image.get_height()+2:
+		for x in stride:
+			samples[y*stride+x] = _occlusion(Vector2(x-.5,y-.5),walls,trees)
 	for y in image.get_height():
 		for x in image.get_width():
-			var at := Vector2(x+.5,y+.5)
-			var opacity := _occlusion(at,walls,trees)
+			var center := (y+1)*stride+x+1
+			var opacity := samples[center]*.56
+			opacity += (samples[center-1]+samples[center+1]+samples[center-stride]+samples[center+stride])*.11
 			if opacity>0.0:
 				image.set_pixel(x,y,Color(1,1,1,opacity))
 	var texture := ImageTexture.create_from_image(image)
 	_masks[key] = texture
 	return texture
 
+func cast_opacity(at: Vector2, walls: int, trees: int) -> float:
+	var edge := cast.normalized().orthogonal()*1.45
+	return _occlusion(at,walls,trees)*.50 + (_occlusion(at-edge,walls,trees)+_occlusion(at+edge,walls,trees))*.25
+
 func _occlusion(at: Vector2, walls: int, trees: int) -> float:
 	for i in range(1,13):
 		var distance := float(i)/12.0
 		var pos := at-cast*distance
 		var cell := Vector2i((pos/GRID).floor())
+		if absi(cell.x)>1 or absi(cell.y)>1:
+			continue
 		var bit := 1 << (cell.x+1+(cell.y+1)*3)
 		if (walls & bit) != 0:
 			return 1.0-smoothstep(.80,1.03,distance)*.70
@@ -107,6 +125,24 @@ func _occlusion(at: Vector2, walls: int, trees: int) -> float:
 		if (local/Vector2(13,9)).length_squared() < 1.0:
 			return .63*(1.0-smoothstep(.47,.83,distance))
 	return 0.0
+
+func wall_contact(edges: int) -> Texture2D:
+	if _wall_contacts.has(edges):
+		return _wall_contacts[edges]
+	var image := Image.create_empty(int(GRID.x),int(GRID.y),false,Image.FORMAT_RGBA8)
+	for y in image.get_height():
+		for x in image.get_width():
+			var distances := Vector4(y+.5,GRID.x-x-.5,GRID.y-y-.5,x+.5)
+			var opacity := 0.0
+			for side in 4:
+				if (edges & (1 << side)) != 0:
+					var fade := 1.0-smoothstep(.0,6.5,distances[side])
+					opacity += (1.0-opacity)*fade*(.60 if side==0 else .47)
+			if opacity>.0:
+				image.set_pixel(x,y,Color(1,1,1,opacity))
+	var texture := ImageTexture.create_from_image(image)
+	_wall_contacts[edges] = texture
+	return texture
 
 func contact_texture() -> Texture2D:
 	if _contact:

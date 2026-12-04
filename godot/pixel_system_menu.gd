@@ -30,7 +30,7 @@ const ENTRIES := {
 		["追踪感知","查看可见足迹和附近气味","map","T","tracking"],
 		["同行者","查看当前跟随你的角色","helm","","/action/companions"],
 		["冒险消息","回顾刚才发生的事件","lamp","","/action/reports"],
-		["原版暂停菜单","打开存档、退休和游戏设置入口","tool","","/action/game_menu"]]
+		["暂停","继续冒险，或切回原版保存和调整设置","tool","Esc","/action/game_menu"]]
 }
 
 var page := "gear"

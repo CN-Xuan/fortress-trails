@@ -95,6 +95,7 @@ var _supplies_tab := ""
 var _vitals: HBoxContainer
 var _item_filter := ""
 var _item_view: VBoxContainer
+var _burden_label: Label
 var _icons := Icons.new()
 
 func _ready() -> void:
@@ -161,6 +162,7 @@ func _fit() -> void:
 	match current.get("kind"):
 		"actions": limit.y = 213
 		"popup": limit = Vector2(435,175)
+		"game_menu": limit = Vector2(270,215)
 		"pile": limit = Vector2(335,265)
 		"object_rest", "field_rest": limit = Vector2(430,180)
 	if current.get("workbench") is Dictionary:
@@ -266,6 +268,14 @@ static func button(text: String, action: Callable, disabled := false) -> Button:
 	return node
 
 func update(snapshot: Dictionary) -> void:
+	var session_changed: bool = snapshot.get("session") != _latest.get("session")
+	if session_changed:
+		_local_panel = ""
+		_session_key = ""
+		nav = {}
+		tracked = {}
+		selected_target = false
+		_native_close.clear()
 	_latest = snapshot
 	var next: Variant = snapshot.get("menu")
 	if next is Dictionary or not snapshot.get("ready",false):
@@ -306,7 +316,7 @@ func update(snapshot: Dictionary) -> void:
 	if next.get("kind")=="conversation":
 		next = next.duplicate()
 		next["speech"] = snapshot.get("speech",{})
-	var changed: bool = int(next.get("revision",0)) != int(current.get("revision",-1)) or next.get("kind") != was
+	var changed: bool = session_changed or int(next.get("revision",0)) != int(current.get("revision",-1)) or next.get("kind") != was
 	if next.get("kind") == "profile":
 		changed = changed or next.get("profile") != current.get("profile") or next.get("needs") != current.get("needs")
 	if next.get("kind") == "conversation":
@@ -322,6 +332,8 @@ func update(snapshot: Dictionary) -> void:
 		_refresh_travel()
 		if current.get("kind") == "survival":
 			_refresh_vitals(current.get("needs",{}))
+		if is_instance_valid(_burden_label):
+			_refresh_burden(_latest.get("burden",{}))
 	var result := str(snapshot.get("result",""))
 	var message: String = {
 		"travel_blocked":"原版当前无法开始快速旅行","travel_end_blocked":"原版当前无法在此结束旅行",
@@ -472,6 +484,7 @@ func _clear_body() -> void:
 	_atlas = null
 	_vitals = null
 	_item_view = null
+	_burden_label = null
 
 func _render() -> void:
 	_clear_body()
@@ -489,7 +502,11 @@ func _render() -> void:
 	_close.text = "确定" if kind == "popup" else ("结束旅行 · Esc" if kind == "travel" else "关闭 · Esc")
 	if kind == "throw_options":
 		_close.text = "取消 · Esc"
+	elif kind == "game_menu":
+		_close.text = "继续冒险 · Esc"
 	match kind:
+		"game_menu":
+			_render_game_menu()
 		"object_detail", "inventory_detail":
 			if current.get("item_detail") is Dictionary:
 				_render_item_detail()
@@ -536,6 +553,20 @@ func _render() -> void:
 				_render_rows()
 		_:
 			_render_rows()
+
+func _render_game_menu() -> void:
+	_body.add_child(label("保存、退出和游戏设置在原版窗口完成。",15,MUTED))
+	var handoff := button("最小化 2.5D 窗口",func(): get_window().mode = Window.MODE_MINIMIZED)
+	handoff.custom_minimum_size.y = 40
+	handoff.tooltip_text = "切回《矮人要塞》后，原版暂停菜单会保持打开"
+	_body.add_child(handoff)
+	var options: Array = current.get("rows",[])
+	if not options.is_empty():
+		var available := PackedStringArray()
+		for option: Dictionary in options:
+			available.append(str(option.get("label","")))
+		_body.add_child(label("原版当前可用",13,ACCENT,false))
+		_body.add_child(label("  ·  ".join(available),14,INK))
 
 func _render_item_detail() -> void:
 	var detail: Dictionary = current.item_detail
@@ -711,6 +742,26 @@ func _render_workbench() -> void:
 static func need_description(level: int) -> String:
 	return ["正常","轻度","中度","严重"][clampi(level,0,3)] if level >= 0 else "无需"
 
+static func burden_name(level: int) -> String:
+	return ["负重正常","超重","严重超重"][clampi(level,0,2)]
+
+static func burden_color(level: int) -> Color:
+	return DANGER if level >= 2 else (ACCENT if level == 1 else MUTED)
+
+func _add_burden() -> void:
+	_burden_label = label("",14)
+	_body.add_child(_burden_label)
+	_refresh_burden(_latest.get("burden",{}))
+
+func _refresh_burden(burden: Dictionary) -> void:
+	_burden_label.visible = not burden.is_empty()
+	if burden.is_empty():
+		return
+	var level := int(burden.get("level",0))
+	var text := "%s  ·  %.2f / %.2f Γ" % [burden_name(level),float(burden.weight)/100.0,float(burden.limit)/100.0]
+	_burden_label.text = text + "  ·  移动减慢" if level > 0 else text
+	_burden_label.add_theme_color_override("font_color",burden_color(level))
+
 func _add_vitals(needs: Dictionary) -> void:
 	_vitals = HBoxContainer.new()
 	_vitals.add_theme_constant_override("separation",8)
@@ -764,6 +815,8 @@ func _render_profile() -> void:
 	if profile.has("age"):
 		header.add_child(label("%s · %d 岁" % [race,int(profile["age"])],14,MUTED,false))
 	_add_vitals(current.get("needs",{}))
+	if current.get("kind") == "profile":
+		_add_burden()
 	var tabs := HBoxContainer.new()
 	_body.add_child(tabs)
 	tabs.add_child(button("属性",_select_profile_page.bind("overview"),_profile_page == "overview"))
@@ -1000,6 +1053,7 @@ func _tabular(title_a: String,title_b: String,parent: VBoxContainer = null) -> A
 	return columns
 
 func _render_items(kind: String) -> void:
+	_add_burden()
 	var controls := HBoxContainer.new()
 	controls.add_theme_constant_override("separation",7)
 	_body.add_child(controls)

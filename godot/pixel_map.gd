@@ -14,6 +14,8 @@ const STEPS := [Vector2i(0,-1),Vector2i(1,0),Vector2i(0,1),Vector2i(-1,0),
 const SOLID := ["WALL","FORTIFICATION","TREE_TRUNK","TRUNK_BRANCH","BRANCH","TWIG"]
 const EMPTY := ["EMPTY","NONE","ENDLESS_PIT","RAMP_TOP"]
 const ROOF_SURFACES := ["FLOOR","WALL","FORTIFICATION"]
+const GRASS := ["GRASS_LIGHT","GRASS_DARK","GRASS_DRY","GRASS_DEAD"]
+const GRASS_TINT := Color("#8b9b65")
 const TERRAIN_NAMES := {"FLOOR":"地面","WALL":"墙","FORTIFICATION":"城垛","RAMP":"上行斜坡",
 	"RAMP_TOP":"下行坡口","STAIR_UP":"上行楼梯","STAIR_DOWN":"下行楼梯","STAIR_UPDOWN":"双向楼梯",
 	"BOULDER":"巨石","PEBBLES":"碎石地","SHRUB":"灌木","SAPLING":"树苗","TREE_TRUNK":"树干",
@@ -38,7 +40,7 @@ var player_level := 0
 var has_map := false
 var cursor := INVALID
 var hovering: Array = []
-var path: Array[Vector2i] = []
+var path: Array[Vector3i] = []
 var targeting := false
 var aiming := false
 var tracking := false
@@ -46,13 +48,20 @@ var _palette: Dictionary = {}
 var _tiles: Dictionary = {}
 var _covered: Dictionary = {}
 var _occluders: Dictionary = {}
+var _wall_edges := {}
+var _sky_exposure := {}
+var _sky_key := -1
 var _fire_walls := {}
+var _meadow_growth := FastNoiseLite.new()
+var _meadow_edges := {}
 var _below: Dictionary = {}
+var _route_tiles := {}
+var _lower_units: Array = []
 var _ramp_layout: Dictionary = {}
 var _lower_ramp_layout: Dictionary = {}
 var _rock_ground := {}
 var _sounds := {}
-var _blocked: Dictionary = {}
+var _occupied: Dictionary = {}
 var _entities: Array = []
 var _items_by_cell := {}
 var _fixtures_by_cell := {}
@@ -74,6 +83,9 @@ var _last_scene := {}
 func _ready() -> void:
 	texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	texture_repeat = CanvasItem.TEXTURE_REPEAT_ENABLED
+	_meadow_growth.seed = 315
+	_meadow_growth.frequency = .17
+	_meadow_growth.fractal_octaves = 2
 
 func update_state(state: Dictionary) -> void:
 	var pos: Array = state.get("pos",[])
@@ -100,6 +112,8 @@ func set_view_level(z: int) -> bool:
 
 func _show_scene(state: Dictionary, next: Vector2i, z: int, session: String, direction: Vector2i) -> void:
 	var new_view := not has_map or z != level or session != _session
+	if session != _session:
+		_tiles_key = -1
 	if new_view or direction.length_squared() > 2:
 		_adventurer.place(_foot(next))
 		_eye = _adventurer.position
@@ -123,6 +137,7 @@ func _show_scene(state: Dictionary, next: Vector2i, z: int, session: String, dir
 		_tiles.clear()
 		_covered.clear()
 		_below.clear()
+		_route_tiles.clear()
 		_fire_walls.clear()
 		var upper := {}
 		var lower := {}
@@ -131,6 +146,7 @@ func _show_scene(state: Dictionary, next: Vector2i, z: int, session: String, dir
 				continue
 			var point := Vector2i(int(row[0]),int(row[1]))
 			var altitude := int(row[2])
+			_route_tiles[Vector3i(point.x,point.y,altitude)] = row
 			if altitude == level:
 				_tiles[point] = row
 				if row[3] in SOLID:
@@ -148,6 +164,7 @@ func _show_scene(state: Dictionary, next: Vector2i, z: int, session: String, dir
 		_lower_ramp_layout = _map_ramps(lower,_tiles)
 		_collect_occluders()
 		_index_rock_ground()
+		_index_meadow_edges()
 	_sounds.clear()
 	for cue: Dictionary in state.get("sounds",[]):
 		var heard_at: Array = cue.get("pos",[])
@@ -157,15 +174,23 @@ func _show_scene(state: Dictionary, next: Vector2i, z: int, session: String, dir
 	if _player.size()>7:
 		_adventurer.observe_action(_player[7].get("motion",{}))
 	_entities = []
+	_lower_units.clear()
 	_items_by_cell.clear()
 	_fixtures_by_cell.clear()
 	_building_floor.clear()
 	_pile_surfaces.clear()
-	_blocked.clear()
+	_occupied.clear()
 	var strides := {}
 	var fire_barriers := _fire_walls.duplicate()
 	for row: Array in state.get("entities",[]):
-		if row.size() < 8 or int(row[4]) != level:
+		if row.size() < 8:
+			continue
+		var altitude := int(row[4])
+		if row[0] == "unit":
+			_occupied[Vector3i(int(row[2]),int(row[3]),altitude)] = true
+			if altitude == level-1 and _shows_below(_entity_cell(row)):
+				_lower_units.append(row)
+		if altitude != level:
 			continue
 		_entities.append(row)
 		_index_object(row)
@@ -177,7 +202,6 @@ func _show_scene(state: Dictionary, next: Vector2i, z: int, session: String, dir
 			fire_barriers[_entity_cell(row)] = true
 		if row[0] == "unit":
 			var target := _entity_cell(row)
-			_blocked[target] = true
 			var id := int(row[1])
 			var previous: Dictionary = _unit_strides.get(id,{}) if not new_view else {}
 			var stride: Stride = previous.get("stride")
@@ -194,6 +218,7 @@ func _show_scene(state: Dictionary, next: Vector2i, z: int, session: String, dir
 			strides[id] = {"stride":stride,"cell":target}
 	_unit_strides = strides
 	_fire.sync(_tiles,state.get("fire_flows",[]),fire_barriers,level,_tiles_key,new_view)
+	_update_shelter_openings(fire_barriers)
 	for tile: Vector2i in _items_by_cell:
 		for entry: Array in items_at(tile):
 			if entry[0]=="item" and entry[6] in DISPLAY_SURFACES:
@@ -243,12 +268,12 @@ func map_point(screen: Vector2) -> Vector2i:
 	var p := screen-(_map_size*.5-_eye).round()
 	return Vector2i(floori(p.x/GRID.x),floori(p.y/GRID.y))
 
-func pick(screen: Vector2, include_player := false) -> Dictionary:
+func pick(screen: Vector2, include_player := false, include_lower := false) -> Dictionary:
 	if include_player and not _own_hit.is_empty() and _own_hit.rect.has_point(screen):
 		return _own_hit
 	for i in range(_picked.size()-1,-1,-1):
 		var hit := _picked[i]
-		if hit.rect.has_point(screen):
+		if hit.rect.has_point(screen) and (int(hit.row[4])==level or (include_lower and _shows_below(map_point(screen)))):
 			return hit
 	return {}
 
@@ -314,27 +339,83 @@ func distance(point: Vector2i) -> int:
 	var offset := (point-cell).abs()
 	return maxi(offset.x,offset.y)
 
-func walkable(point: Vector2i) -> bool:
-	return targetable(point) and _tiles[point][3] not in SOLID and not _blocked.has(point) and int(_tiles[point][5]) < 4
+func _shows_below(point: Vector2i) -> bool:
+	var above: Array = _tiles.get(point,[])
+	return _below.has(point) and (above.is_empty() or (above[3] in EMPTY and int(above[5])==0))
 
-func route_to(goals: Array[Vector2i]) -> Array[Vector2i]:
-	var next: Array[Vector2i] = [cell]
-	var visited := {cell:cell}
+func player_position() -> Vector3i:
+	return Vector3i(cell.x,cell.y,player_level)
+
+func _walkable_at(point: Vector3i) -> bool:
+	var row: Array = _route_tiles.get(point,[])
+	return not row.is_empty() and row[3] not in EMPTY and row[3] not in SOLID and not _occupied.has(point) and int(row[5]) < 4
+
+func walkable(point: Vector2i) -> bool:
+	return _walkable_at(Vector3i(point.x,point.y,level))
+
+func walk_destination(point: Vector2i) -> Vector3i:
+	return Vector3i(point.x,point.y,level-1 if _shows_below(point) else level)
+
+func _shape(point: Vector3i) -> String:
+	var row: Array = _route_tiles.get(point,[])
+	return "" if row.is_empty() else str(row[3])
+
+func _has_ramp_exit(low: Vector3i) -> bool:
+	if _shape(low) != "RAMP" or _shape(low+Vector3i(0,0,1)) != "RAMP_TOP":
+		return false
+	for offset: Vector2i in STEPS:
+		if _shape(low+Vector3i(offset.x,offset.y,0)) in ["WALL","FORTIFICATION"]:
+			return true
+	return false
+
+func _step_destination(from: Vector3i, offset: Vector2i) -> Vector3i:
+	var flat := from+Vector3i(offset.x,offset.y,0)
+	if _walkable_at(flat):
+		if offset.x == 0 or offset.y == 0 or (_walkable_at(from+Vector3i(offset.x,0,0)) and _walkable_at(from+Vector3i(0,offset.y,0))):
+			return flat
+		return from
+	if _shape(flat) == "RAMP_TOP":
+		var down := flat-Vector3i(0,0,1)
+		if _walkable_at(down) and _has_ramp_exit(down):
+			return down
+	var up := flat+Vector3i(0,0,1)
+	if _shape(flat) in ["WALL","FORTIFICATION"] and _has_ramp_exit(from) and _walkable_at(up):
+		return up
+	return from
+
+func _stair_destination(from: Vector3i, up: bool) -> Vector3i:
+	var next := from+Vector3i(0,0,1 if up else -1)
+	var lower := from if up else next
+	var upper := next if up else from
+	if _walkable_at(next) and _shape(lower) in ["STAIR_UP","STAIR_UPDOWN"] and _shape(upper) in ["STAIR_DOWN","STAIR_UPDOWN"]:
+		return next
+	return from
+
+func can_route_step(from: Vector3i, to: Vector3i) -> bool:
+	var offset := Vector2i(to.x-from.x,to.y-from.y)
+	if offset == Vector2i.ZERO:
+		return absi(to.z-from.z)==1 and _stair_destination(from,to.z>from.z)==to
+	return offset in STEPS and _step_destination(from,offset)==to
+
+func route_to(goals: Array[Vector3i]) -> Array[Vector3i]:
+	var origin := player_position()
+	var next: Array[Vector3i] = [origin]
+	var visited := {origin:origin}
 	var index := 0
 	while index < next.size():
 		var from := next[index]
 		index += 1
 		if from in goals:
-			var route: Array[Vector2i] = []
-			while from != cell:
+			var route: Array[Vector3i] = []
+			while from != origin:
 				route.push_front(from)
 				from = visited[from]
 			return route
+		var neighbors: Array[Vector3i] = [_stair_destination(from,true),_stair_destination(from,false)]
 		for step: Vector2i in STEPS:
-			var to := from+step
-			if visited.has(to) or not walkable(to):
-				continue
-			if step.x != 0 and step.y != 0 and (not walkable(from+Vector2i(step.x,0)) or not walkable(from+Vector2i(0,step.y))):
+			neighbors.append(_step_destination(from,step))
+		for to in neighbors:
+			if visited.has(to):
 				continue
 			visited[to] = from
 			next.append(to)
@@ -408,7 +489,7 @@ func _tile_style(row: Array) -> Array:
 			tint = Color("#a07d5a")
 		"GRASS_LIGHT","GRASS_DARK","PLANT","TREE":
 			kind = "grass"
-			tint = Color("#7e8c55") if key in ["GRASS_LIGHT","PLANT"] else Color("#697d51")
+			tint = GRASS_TINT if key in ["GRASS_LIGHT","PLANT"] else Color("#859663")
 		"SOIL","MUD","SAND":
 			kind = "dirt"
 			tint = Color("#9a7a55")
@@ -431,6 +512,21 @@ func _tile_style(row: Array) -> Array:
 	if str(row[3]).begins_with("STAIR"):
 		kind = "stairs"
 	return [kind,_color_key(row[7] if row.size()>7 else "",tint)]
+
+func _index_meadow_edges() -> void:
+	_meadow_edges.clear()
+	for tile: Vector2i in _tiles:
+		var row: Array = _tiles[tile]
+		if row[3] != "FLOOR" or row[4] not in ["SOIL","MUD","SAND"] or int(row[5]) > 0 or _sheltered(tile):
+			continue
+		var borders := 0
+		for i in 4:
+			var neighbor: Vector2i = tile+STEPS[i]
+			var grass: Array = _tiles.get(neighbor,[])
+			if not grass.is_empty() and grass[3] == "FLOOR" and grass[4] in ["GRASS_LIGHT","GRASS_DARK"] and int(grass[5]) == 0 and not _sheltered(neighbor):
+				borders |= 1 << i
+		if borders:
+			_meadow_edges[tile] = borders
 
 func _index_rock_ground() -> void:
 	_rock_ground.clear()
@@ -546,8 +642,18 @@ func _draw_building_floor(tile: Vector2i, area: Rect2, light: Color, variant: in
 
 func _collect_occluders() -> void:
 	_occluders.clear()
+	_wall_edges.clear()
 	for tile: Vector2i in _tiles:
-		if _tiles[tile][3] in SOLID or _sheltered(tile):
+		if _tiles[tile][3] in SOLID:
+			continue
+		var contact := 0
+		for i in 4:
+			var adjacent: Array = _tiles.get(tile+STEPS[i],[])
+			if not adjacent.is_empty() and adjacent[3] in SOLID and adjacent[4] != "TREE":
+				contact |= 1 << i
+		if contact != 0:
+			_wall_edges[tile] = contact
+		if _sheltered(tile):
 			continue
 		var walls := 0
 		var trees := 0
@@ -570,11 +676,38 @@ func _sheltered(tile: Vector2i) -> bool:
 	var row: Array = _tiles.get(tile,[])
 	return row.size()>8 and not bool(row[8])
 
+func _update_shelter_openings(barriers: Dictionary) -> void:
+	var key := hash([_tiles_key,barriers])
+	if key == _sky_key:
+		return
+	_sky_key = key
+	_sky_exposure.clear()
+	var edge: Array[Vector2i] = []
+	for tile: Vector2i in _tiles:
+		if not barriers.has(tile) and not _sheltered(tile) and _tiles[tile][3] not in EMPTY:
+			edge.append(tile)
+	for strength in [.57,.36,.18]:
+		var inside_edge: Array[Vector2i] = []
+		for tile in edge:
+			for i in 4:
+				var neighbor: Vector2i = tile+STEPS[i]
+				if not _tiles.has(neighbor) or barriers.has(neighbor) or _sky_exposure.has(neighbor):
+					continue
+				if _sheltered(neighbor) and _tiles[neighbor][3] not in EMPTY:
+					_sky_exposure[neighbor] = strength
+					inside_edge.append(neighbor)
+		edge = inside_edge
+
 func _sprite_light(tile: Vector2i, at: Vector2) -> Color:
 	if _sheltered(tile):
-		return _fire.tint(tile,_light.inside)
+		return _fire.tint(tile,_light.shelter_light(_sky_exposure.get(tile,0.0)))
 	var world := at-(_map_size*.5-_eye).round()
 	var ambient := _light.outside.lerp(_light.outside*Light.CLOUD_SHADE,_light.shade_under_cloud(world))
+	if _light.sun_strength>.01 and _occluders.has(tile):
+		var occluders: Vector2i = _occluders[tile]
+		var local := (at-screen_point(tile)+Vector2(16,17)).clamp(Vector2.ZERO,GRID-Vector2.ONE)
+		var shadow := _light.cast_opacity(local,occluders.x,occluders.y)*_light.sun_strength
+		ambient = ambient.lerp(ambient*Color("#777e93"),shadow)
 	return _fire.tint(tile,ambient)
 
 func _draw() -> void:
@@ -588,7 +721,7 @@ func _draw() -> void:
 	var margin := Rect2(Vector2(-44,-47),_map_size+Vector2(88,98))
 	for tile: Vector2i in _below:
 		var foot := screen_point(tile)
-		if not margin.has_point(foot) or (_tiles.has(tile) and _tiles[tile][3] not in EMPTY):
+		if not margin.has_point(foot) or not _shows_below(tile):
 			continue
 		var style := _tile_style(_below[tile])
 		var color: Color = style[1]
@@ -597,6 +730,14 @@ func _draw() -> void:
 		var shading := .27 if _lower_ramp_layout.has(tile) else .53
 		draw_texture_rect(_ground_texture(style[0],variant,_lower_ramp_layout,tile),inset,false,
 			color.lerp(Color("#354044"),shading).darkened(.16))
+	for row: Array in _lower_units:
+		var tile := _entity_cell(row)
+		var foot := screen_point(tile)+Vector2(0,2)
+		if margin.has_point(foot):
+			_prepare_actor_or_object(row,tile,foot,null,2)
+	for paint in _paints:
+		_draw_actor_or_object(paint)
+	_paints.clear()
 	for tile: Vector2i in _tiles:
 		var foot := screen_point(tile)
 		if not margin.has_point(foot):
@@ -608,9 +749,10 @@ func _draw() -> void:
 		var texture: Array = _tile_style(r)
 		var variant := posmod(tile.x*37+tile.y*53+tile.x*tile.y*11,11)
 		var tone: Color = texture[1]
-		tone = tone.lerp(Color("#92836b"),.055*(1.0+sin(tile.x*.78+tile.y*.52)))
+		if texture[0] != "grass":
+			tone = tone.lerp(Color("#92836b"),.055*(1.0+sin(tile.x*.78+tile.y*.52)))
 		var sheltered := _sheltered(tile)
-		var light := _light.inside if sheltered else _light.outside
+		var light := _light.shelter_light(_sky_exposure.get(tile,0.0)) if sheltered else _light.outside
 		if r[3] in SOLID and r[4]!="FIRE":
 			var tree: bool = r[4] == "TREE"
 			if tree:
@@ -631,7 +773,16 @@ func _draw() -> void:
 			ground_tone = backdrop[1]
 		elif r[3]=="BOULDER":
 			ground_kind = "dirt" if texture[0]=="dirt" else "stone"
-		draw_texture_rect(_ground_texture(ground_kind,variant,_ramp_layout,tile),surface,false,ground_tone*light)
+		var grass_floor: bool = ground_kind == "grass" and r[3] in ["FLOOR","BOULDER","PEBBLES"]
+		var borders: int = _meadow_edges.get(tile,0) if not _fire.burning(tile) else 0
+		if grass_floor or borders:
+			var source := Rect2(Vector2(tile)*GRID,GRID)
+			var grass_tone := ground_tone if grass_floor else GRASS_TINT
+			draw_texture_rect_region(art.meadow(),surface,source,grass_tone*light,false,false)
+			if borders:
+				draw_texture_rect(art.dirt_edge(variant,borders),surface,false,ground_tone*light)
+		else:
+			draw_texture_rect(_ground_texture(ground_kind,variant,_ramp_layout,tile),surface,false,ground_tone*light)
 		if _building_floor.has(tile) and r[3] not in SOLID:
 			_draw_building_floor(tile,surface,light,variant)
 		if r[3]=="BOULDER":
@@ -647,6 +798,8 @@ func _draw() -> void:
 			draw_texture_rect(art.tile("water",variant),surface,false,fluid.darkened(float(r[5])*.032)*light)
 			_draw_shore(tile,surface.position,fluid*light)
 			_ambient.draw_liquid(self,tile,surface,bool(r[6]),light)
+		elif r[3]=="FLOOR" and r[4] in GRASS and not _building_floor.has(tile) and not _fire.burning(tile):
+			_draw_meadow_cover(tile,surface,r[4],variant,light,sheltered)
 		if r[3] not in SOLID:
 			if not sheltered and _light.cloud_strength>.001:
 				var source := Rect2(_light.cloud_source(Vector2(tile)*GRID),GRID/Light.CLOUD_SCALE)
@@ -656,6 +809,8 @@ func _draw() -> void:
 				var occluders: Vector2i = _occluders[tile]
 				var shadow := _light.ground_shadow(occluders.x,occluders.y)
 				draw_texture_rect(shadow,surface,false,Color(Light.SHADOW,_light.sun_strength))
+			if _wall_edges.has(tile):
+				draw_texture_rect(_light.wall_contact(_wall_edges[tile]),surface,false,Color(Light.CONTACT,.69))
 		_fire.draw_glow(self,tile,surface,light)
 		if tracking:
 			_ambient.draw_track(self,tile,foot)
@@ -684,9 +839,11 @@ func _draw() -> void:
 			draw_texture_rect(_light.contact_texture(),Rect2(root-Vector2(15,1),Vector2(30,8)),
 				false,Color(Light.CONTACT,.51))
 	for point in path:
-		var dot := screen_point(point)-Vector2(0,6)
-		if margin.has_point(dot):
-			draw_rect(Rect2(dot-Vector2(2,1),Vector2(4,2)),Color(AMBER,.62))
+		var tile := Vector2i(point.x,point.y)
+		var lower := point.z == level-1 and _shows_below(tile)
+		var dot := screen_point(tile)-Vector2(0,6)
+		if margin.has_point(dot) and (point.z==level or lower):
+			draw_rect(Rect2(dot-Vector2(2,1),Vector2(4,2)),Color(Color("#a7c2c6") if lower else AMBER,.62))
 	if aiming and cursor!=INVALID:
 		var tint := Color("#a6d7e8") if targetable(cursor) and cursor!=cell else Color("#aba7a1")
 		var box := _aim_box()
@@ -748,19 +905,25 @@ func _draw_sounds(margin: Rect2) -> void:
 		for x in [-3,0,3]:
 			draw_rect(Rect2(at+Vector2(x,0),Vector2(1,1)),edge)
 
+func _draw_meadow_cover(tile: Vector2i, surface: Rect2, ground: String, variant: int, light: Color, sheltered: bool) -> void:
+	var growth := _meadow_growth.get_noise_2dv(Vector2(tile))
+	var density := 1
+	if growth < -.18:
+		density = 0
+	elif growth > .20:
+		density = 2
+	if not sheltered and ground in ["GRASS_LIGHT","GRASS_DARK"]:
+		var bloom := _meadow_growth.get_noise_2dv(Vector2(tile+Vector2i(133,217)))
+		if bloom > .22:
+			draw_texture_rect(art.wildflowers(variant,bloom > .34),surface,false,light)
+		elif bloom < -.25 and density > 0:
+			draw_texture_rect(art.clover(variant),surface,false,light)
+	var wind := sin(_ambient.clock*1.55+tile.x*.51+tile.y*.32)
+	var sway := 0 if sheltered else roundi(wind)
+	draw_texture_rect(art.grass_patch(ground,variant,sway,density),surface,false,light)
+
 func _draw_ground_edges(tile: Vector2i, origin: Vector2, kind: String, variant: int) -> void:
 	var north: Array = _tiles.get(tile+Vector2i.UP,[])
-	if not north.is_empty() and north[3] in SOLID:
-		var tree: bool = north[4] == "TREE"
-		if not tree:
-			draw_rect(Rect2(origin,Vector2(32,2)),Color(Light.CONTACT,.31))
-			draw_rect(Rect2(origin+Vector2(0,2),Vector2(32,2)),Color(Light.CONTACT,.13))
-	for side in [-1,1]:
-		var near: Array = _tiles.get(tile+Vector2i(side,0),[])
-		if not near.is_empty() and near[3] in SOLID and near[4] != "TREE":
-			var edge := 30 if side>0 else 0
-			draw_rect(Rect2(origin+Vector2(edge,0),Vector2(2,24)),Color(Light.CONTACT,.27))
-			draw_rect(Rect2(origin+Vector2(edge-side*2,0),Vector2(2,24)),Color(Light.CONTACT,.10))
 	if kind in ["stone","paving"] and not north.is_empty() and str(north[4]).begins_with("GRASS"):
 		var moss := Color("#68724f")
 		for x in [variant%4,9+variant,23+variant%5]:
@@ -883,7 +1046,11 @@ func _draw_actor_or_object(paint: Dictionary) -> void:
 		draw_texture_rect(_light.contact_texture(),Rect2(foot-Vector2(7,0),Vector2(14,4)),false,Color(Light.CONTACT,.42))
 	if own:
 		draw_rect(Rect2(foot-Vector2(9,-3),Vector2(18,1)),Color("#d4c087b6"))
-	draw_texture_rect(tex,bounds,false,_sprite_light(paint.tile,foot))
+	var lower := int(row[4]) < level
+	var shade := _sprite_light(paint.tile,foot)
+	if lower:
+		shade *= Color("#a6bcc4")
+	draw_texture_rect(tex,bounds,false,shade)
 	var stride: Stride = paint.stride
 	if stride and stride.motion_time<.28:
 		_draw_action_effect(stride,foot)
